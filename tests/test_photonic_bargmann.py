@@ -373,6 +373,38 @@ def test_barrier_and_unsupported_operations():
         dqp.Kerr(cutoff=3).get_bargmann()
 
 
+@pytest.mark.parametrize('gate', [dqp.ControlledX, dqp.ControlledZ])
+@pytest.mark.parametrize('strength', [-1.0, 0.0, 0.31, 1.0])
+def test_controlled_kernel_matches_optical_decomposition(gate, strength):
+    # The independent Fock decomposition mixes modes on either side of two squeezers.
+    # Retain every intermediate photon partition needed by the low-energy block.
+    s = torch.tensor(strength, dtype=torch.double, requires_grad=True)
+    op = gate(s, cutoff=7)
+    actual = op.get_bargmann().to_fock((3,) * 4)[0]
+    expected = op.update_matrix_state()[:3, :3, :3, :3]
+    torch.testing.assert_close(actual, expected.to(actual), rtol=1e-10, atol=1e-11)
+    grad = torch.autograd.grad(actual[0, 0, 0, 0].real, s)[0]
+    torch.testing.assert_close(grad, -s / 4 * (1 + s.square() / 4) ** -1.5)
+
+
+@pytest.mark.parametrize('gate', [dqp.ControlledX, dqp.ControlledZ])
+@pytest.mark.parametrize('density', [False, True])
+def test_controlled_inverse_keeps_non_gaussian_state(gate, density):
+    initial = BargmannState([1, 0]).double()
+    if density:
+        initial = initial.to_dm()
+    result = gate(-1.0).double()(gate(1.0).double()(initial))
+    torch.testing.assert_close(result.to_fock(3), initial.to_fock(3), rtol=1e-11, atol=1e-11)
+
+
+def test_sum_preserves_widely_separated_peaks():
+    epsilon = math.atanh(10**-1.5)
+    left = dqp.GKPStateBargmann(1.23, 0.67, epsilon=epsilon)
+    right = dqp.GKPStateBargmann(0.2, 0.31, epsilon=epsilon)
+    out = dqp.ControlledX(1.0).double()(left.tensor_product(right))
+    torch.testing.assert_close(out.norm(), torch.ones(1, dtype=torch.double), atol=1e-10, rtol=1e-10)
+
+
 def test_direct_gate_and_channel_apply_to_bargmann_state():
     ket = BargmannState([1], cutoff=2).to(dtype)
     shifted = dqp.PhaseShift(0.3)(ket)

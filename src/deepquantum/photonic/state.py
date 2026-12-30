@@ -525,11 +525,17 @@ class BargmannState(nn.Module):
                 self._log_scale = None
         super()._load_from_state_dict(state_dict, prefix, *args)
 
-    def _new(self, polyexp: BargmannPolyExp, den_mat: bool | None = None) -> 'BargmannState':
-        """Wrap an evolution result with the same default readout cutoff."""
+    def _new(
+        self, polyexp: BargmannPolyExp, den_mat: bool | None = None, *, other_states: Sequence['BargmannState'] = ()
+    ) -> 'BargmannState':
+        """Preserve the default cutoff and endpoint loss derivatives of all input kernels."""
         den_mat = self.den_mat if den_mat is None else den_mat
         state = BargmannState(polyexp, den_mat=den_mat, cutoff=self.cutoff)
-        if fields := getattr(self, '_loss_fields', None):
+        fields = getattr(self, '_loss_fields', ())
+        if other_states:
+            inherited = (pair for source in other_states for pair in getattr(source, '_loss_fields', ()))
+            fields = list({id(pair[0]): pair for pair in (*fields, *inherited)}.values())
+        if fields:
             state._loss_fields = fields
         return state
 
@@ -558,8 +564,11 @@ class BargmannState(nn.Module):
         return tuple(s if s.mat_a.dtype == dtype else s._new(s.polyexp.to(dtype=dtype)) for s in states)
 
     @staticmethod
-    def _cat_batch(states: list['BargmannState']) -> 'BargmannState':
-        """Concatenate kernels on the same modes, padding absent terms and polynomial orders with zeros."""
+    def _cat_batch(states: list['BargmannState'], *, shared_matrix: bool = False) -> 'BargmannState':
+        """Concatenate kernels, padding absent terms and polynomial orders with zeros.
+
+        Use shared_matrix only for identical, non-trainable quadratic blocks across all rows.
+        """
         first = states[0]
         sizes = max((s._aux_sizes for s in states), key=len)
         if any(s._aux_sizes != sizes[: len(s._aux_sizes)] for s in states):
@@ -571,8 +580,15 @@ class BargmannState(nn.Module):
                 [torch.nn.functional.pad(s.polyexp._term_scales(), (0, width - s.polyexp.nlin)) for s in states]
             )
         if all(s.coeff_c.shape[1:] == first.coeff_c.shape[1:] for s in states):
-            values = [torch.cat([getattr(s, name) for s in states]) for name in ('mat_a', 'vec_b', 'coeff_c')]
-            return first._new(BargmannPolyExp._from_tensors(*values, sizes, scale))
+            vec_b = torch.cat([s.vec_b for s in states])
+            coeff_c = torch.cat([s.coeff_c for s in states])
+            mat_a = (
+                first.mat_a[:1].expand(len(vec_b), -1, -1, -1)
+                if shared_matrix
+                else torch.cat([s.mat_a for s in states])
+            )
+            polyexp = BargmannPolyExp._from_tensors(mat_a, vec_b, coeff_c, sizes, scale)
+            return first._new(polyexp, other_states=states[1:])
         shapes = [(*s.coeff_c.shape[1:], *((1,) * (len(sizes) - len(s._aux_sizes)))) for s in states]
         target = tuple(map(max, zip(*shapes, strict=True)))
         matrices, vectors, coefficients = [], [], []
@@ -585,7 +601,7 @@ class BargmannState(nn.Module):
         polyexp = BargmannPolyExp._from_tensors(
             torch.cat(matrices), torch.cat(vectors), torch.cat(coefficients), sizes, scale
         )
-        return first._new(polyexp)
+        return first._new(polyexp, other_states=states[1:])
 
     def apply_unitary(self, kernel: BargmannPolyExp, wires: list[int]) -> 'BargmannState':
         r"""Apply a unitary operation as :math:`U|\psi\rangle` or :math:`U\rho U^\dagger`.
@@ -657,7 +673,7 @@ class BargmannState(nn.Module):
             order = ket + bra
         if order is not None:
             polyexp = polyexp.reorder(order)
-        return self._new(polyexp, den_mat=first.den_mat)
+        return self._new(polyexp, den_mat=first.den_mat, other_states=(other,))
 
     def reorder(self, wires: list[int]) -> 'BargmannState':
         """Permute modes so new mode :math:`i` is old mode ``wires[i]``, reordering both ket and bra variables."""

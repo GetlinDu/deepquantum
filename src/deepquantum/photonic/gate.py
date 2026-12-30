@@ -1672,6 +1672,22 @@ class QuadraticPhase(SingleGate):
         return f'wires={self.wires}, s={self.s.item()}'
 
 
+def _controlled_bargmann(matrix: torch.Tensor) -> BargmannPolyExp:
+    """Return a CX or CZ kernel in output/input order with positive vacuum amplitude."""
+    # For both shears a' = U a + V a†, U† U = det(U) I and det(U) = 1 + (s/2)^2.
+    # Thus the output/input block (U†)^(-1) needs no matrix inverse.
+    u, v = matrix[:2, :2], matrix[:2, 2:]
+    inv_det = (1 + u[0, 1].real.square() + u[0, 1].imag.square()).reciprocal()
+    cross = u * inv_det
+    output = torch.cat([v @ cross.mT, cross], dim=1)
+    inputs = torch.cat([cross.mT, -cross.mT @ v.conj()], dim=1)
+    kernel = _gaussian_bargmann(torch.cat([output, inputs]), u.new_zeros(4), inv_det.sqrt())
+    # A shear can push peak amplitudes below machine range even if the input
+    # comb was representable. Keep the contraction exponent until readout.
+    kernel.log_scale = kernel._term_scales()
+    return kernel
+
+
 class ControlledX(DoubleGate):
     r"""Controlled-X gate.
 
@@ -1786,6 +1802,10 @@ class ControlledX(DoubleGate):
         x = s / 2
         mat = torch.stack([one, -x, zero, x, x, one, x, zero, zero, x, one, -x, x, zero, x, one]).reshape(4, 4) + 0j
         return mat
+
+    def get_bargmann(self) -> BargmannPolyExp:
+        """Return the SUM kernel, including negative gain for inverse SUM."""
+        return _controlled_bargmann(self.get_matrix(self.s))
 
     def update_matrix(self) -> torch.Tensor:
         """Update the local symplectic matrix acting on annihilation and creation operators."""
@@ -1952,6 +1972,10 @@ class ControlledZ(DoubleGate):
         x = 1j * s / 2
         mat = torch.stack([one, x, zero, x, x, one, x, zero, zero, -x, one, -x, -x, zero, -x, one]).reshape(4, 4)
         return mat
+
+    def get_bargmann(self) -> BargmannPolyExp:
+        """Return the controlled momentum-displacement kernel."""
+        return _controlled_bargmann(self.get_matrix(self.s))
 
     def update_matrix(self) -> torch.Tensor:
         """Update the local symplectic matrix acting on annihilation and creation operators."""

@@ -4288,7 +4288,7 @@ class QumodeCircuit(Operation):
         Args:
             wires: Two distinct input wires in preparation order.
             method: ``'qunaught_bs'`` mixes two qunaughts on a balanced beam splitter.
-                ``'controlled'`` applies a unit SUM from logical plus to logical zero (Bosonic only).
+                ``'controlled'`` applies a unit SUM from logical plus to logical zero.
             epsilon: Positive damping for both sources or a pair in wire order.
             amp_cutoff: Bosonic Gaussian weight threshold, as in :meth:`gkp`.
             env_cutoff: Bargmann relative peak envelope threshold, as in :meth:`qunaught`.
@@ -4304,8 +4304,6 @@ class QumodeCircuit(Operation):
         if method == 'qunaught_bs':
             angles = (None, None)
         elif method == 'controlled':
-            if self.backend != 'bosonic':
-                raise NotImplementedError('Controlled GKP Bell preparation requires the Bosonic backend')
             angles = (_GKP_ANGLES['+'], _GKP_ANGLES['0'])
         else:
             raise ValueError("Expected method 'qunaught_bs' or 'controlled'")
