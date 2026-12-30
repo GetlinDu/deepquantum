@@ -18,10 +18,12 @@ import deepquantum.photonic as dqp
 from .._components import check_expansion, reduce_components
 from .._optics import gaussian_noise, translate
 from ..state import BargmannState, _has_derivative
+from .feedback import FrameReceipt, OuterDecoder, run_concatenated
 from .gkp import _decode_grid
 from .heralding import EventCalibration, Use
 from .ideal import IdealGKPState, random_shift, retain_bell_output
 from .knill import _default_spacing
+from .outer import OuterBatch, OuterObservation
 from .readout import GKPCode, conditional_fidelity, logical_readout, physical_moments, trajectory_summary
 from .records import Frame, VisibleRecord, commit_action, decode_record
 from .resources import PreparedResource
@@ -205,6 +207,7 @@ class Trajectory:
     failure: str | None = None
     partial_samples: tuple = ()
     partial_receipts: tuple = ()
+    outer_receipts: tuple[FrameReceipt, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -217,6 +220,14 @@ class RunResult:
     steps: tuple[ProtocolStep, ...]
     trajectories: tuple[Trajectory, ...]
     elapsed_s: float
+
+    def analog_information(
+        self, logical_id: str | None = None, *, outer_rounds=None, correlation_group: str | None = None
+    ) -> OuterBatch:
+        """Export the decoder-visible information for this block, preserving failed shots."""
+        key = self.resolved_config['logical_id'] if logical_id is None else logical_id
+        groups = None if correlation_group is None else {key: correlation_group}
+        return OuterBatch.from_runs({key: self}, outer_rounds=outer_rounds, correlation_groups=groups)
 
     @property
     def summary(self):
@@ -507,14 +518,41 @@ class GKPQECSimulator:
             cases[f'C{k + 1:02}'] = cls(**(params | options))
         return cases
 
-    def run(self, data=None, *, outcomes=None, event_rules=None, auxiliaries=None) -> RunResult:
+    def run(
+        self,
+        data=None,
+        *,
+        outcomes=None,
+        event_rules=None,
+        auxiliaries=None,
+        logical_id: str = 'q0',
+        outer_decoder: OuterDecoder | None = None,
+        outer_syndromes=None,
+    ) -> RunResult:
         """Measure or fix each round in order. No failed experiment is silently repeated.
 
         outcomes contains one row per round, with one element per requested axis.
         Use None to sample. For ideal grids specify a modular representative at
         lattice scale before frame compensation, consistent with the realized shifts.
         A supplied auxiliary sequence contains one prepared joint auxiliary per round.
+
+        With an outer decoder, the single logical block follows the same callback
+        contract as :func:`deepquantum.photonic.qec.feedback.run_concatenated`.
+        The resulting Pauli frame is used in the next slot and terminal readout.
         """
+        if not isinstance(logical_id, str) or not logical_id.strip():
+            raise ValueError('Expected a nonempty logical ID')
+        inputs = dict(data=data, outcomes=outcomes, event_rules=event_rules, auxiliaries=auxiliaries)
+        if outer_decoder is not None:
+            return run_concatenated(
+                {logical_id: self}, outer_decoder, syndromes=outer_syndromes, inputs={logical_id: inputs}
+            )[logical_id]
+        if outer_syndromes is not None:
+            raise ValueError('Outer syndromes require an outer decoder')
+        return next(self._stream(logical_id, False, **inputs))
+
+    def _stream(self, logical_id, outer_feedback, data=None, *, outcomes=None, event_rules=None, auxiliaries=None):
+        """Yield only the final result unless the outer decoder needs round and shot barriers."""
         cfg = self.config
         if self.units != (dqp.hbar, dqp.kappa):
             raise ValueError('Photonic units changed after experiment configuration')
@@ -551,22 +589,38 @@ class GKPQECSimulator:
             else None
         )
         initial = None if cfg.strict else _prepare(cfg, data, code)
-        shots = tuple(
-            self._trajectory(i, initial, data, code, outcomes, event_rules, auxiliaries)
-            for i in range(1, cfg.shots + 1)
-        )
+        shots = []
+        for index in range(1, cfg.shots + 1):
+            shot = yield from self._trajectory(
+                index, initial, data, code, outcomes, event_rules, auxiliaries, logical_id if outer_feedback else None
+            )
+            shots.append(shot)
+            if outer_feedback:
+                yield None  # End of this attempt, including early failures.
         resolved = _snapshot(cfg)
+        resolved.update(
+            logical_id=logical_id,
+            outer_feedback=outer_feedback,
+            external_data=data is not None,
+            external_auxiliaries=auxiliaries is not None,
+            external_rules=event_rules is not None,
+        )
         if cfg.pipeline is None:
             resolved['rule'] = 'standard'
         resolved['outcomes'] = _snapshot(outcomes)
         resolved['calibration'] = getattr(event_rules, 'version', None)
         resolved['sigma_source'] = 'explicit' if 'sigma_eff' in self.raw_config else 'integration_example'
         resolved['pipeline'] = cfg.pipeline or _STANDARD_PIPELINE
-        return RunResult(
-            _snapshot(self.raw_config), resolved, _manifest(cfg), self.steps, shots, time.perf_counter() - started
+        yield RunResult(
+            _snapshot(self.raw_config),
+            resolved,
+            _manifest(cfg),
+            self.steps,
+            tuple(shots),
+            time.perf_counter() - started,
         )
 
-    def _trajectory(self, index, initial, data, code, outcomes, event_rules, auxiliaries):
+    def _trajectory(self, index, initial, data, code, outcomes, event_rules, auxiliaries, logical_id):
         cfg = self.config
         seed = cfg.seed + index - 1
         rng = torch.Generator(device=cfg.device).manual_seed(seed)
@@ -578,6 +632,7 @@ class GKPQECSimulator:
         frame = Frame()
         ledger = {}
         actions, rounds, resources, diagnostics = [], [], [], []
+        outer_receipts = []
         start = data.event.spec.ready if isinstance(data, PreparedResource) else 0.0
         if isinstance(data, PreparedResource):
             spec = data.event.spec
@@ -606,6 +661,7 @@ class GKPQECSimulator:
                 failure,
                 partial,
                 receipts,
+                tuple(outer_receipts),
             )
 
         schedule = groupby(self.steps, key=attrgetter('round_id'))
@@ -754,6 +810,25 @@ class GKPQECSimulator:
                 timeline.update(output_mode=timeline['input_mode'])
                 diagnostics.append(timeline)
                 return finish(failure=status)
+            if logical_id is not None:
+                observation = OuterObservation.from_round(
+                    result,
+                    logical_id=logical_id,
+                    input_mode=timeline['input_mode'],
+                    output_mode=timeline['output_mode'],
+                )
+                update = yield observation
+                if update is None:
+                    diagnostics.append(timeline)
+                    return finish(failure='outer_incomplete')
+                checks, correction = update
+                bits = tuple(a ^ b for a, b in zip(frame.pauli, correction, strict=True))
+                frame = Frame(frame.continuous, bits)
+                if cfg.strict:
+                    state.update_frame(*correction)
+                if any(correction):
+                    actions.append('pauli_frame')
+                outer_receipts.append(FrameReceipt(observation, checks, correction, frame))
             diagnostics.append(timeline)
         if not cfg.evaluate:
             return finish()
