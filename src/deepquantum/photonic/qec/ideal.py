@@ -84,7 +84,8 @@ class IdealGKPState(nn.Module):
         if label == 'qunaught':
             return cls(None).to(device=device, dtype=dtype)
         ket = logical_vector(tuple(label) if isinstance(label, list) else label)
-        return cls(ket.to(device=device, dtype=torch.cdouble if dtype == torch.float64 else torch.cfloat))
+        # Form the normalized projector before rounding the amplitudes to float32.
+        return cls(ket).to(device=device, dtype=dtype)
 
     def _apply(self, fn: Any) -> 'IdealGKPState':
         dm = self.logical_dm

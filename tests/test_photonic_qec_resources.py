@@ -265,6 +265,33 @@ def test_t24a_test_split_fallback_timing_and_coverage():
     assert model.compare([rows[0], row(2, (1,), batch='another')], 'D').permutation_fraction is None
 
 
+def test_t24a_wait_matches_translated_clocks_without_merging_adjacent_calibrations():
+    def use(ready, wait, batch='test', key='q', pattern_at=0):
+        spec = replace(_spec('plus', key, batch), ready=ready, pattern_at=pattern_at)
+        event = ResourceEvent(spec, 'pnrd', (1,), (0,), (0,))
+        return Use(event, 'steane', 1, ready + wait, ready + wait)
+
+    first = CalibrationProbe(use(0, 0.2, 'train'), (0.3, 0.3), (0.2, 0.2), (0.1, 0.1))
+    model = EventCalibration.fit([first], version='clock')
+    for ready in (0.0, 0.1, 1.0):
+        row = use(ready, 0.2, key='held')
+        decision = model.compare([row], 'C').decisions[0]
+        assert decision.level == 'C' and decision.rule.gain == (0.5, 0.5)
+        assert decision.cutoff == row.cutoff
+    other = use(0.1, 0.21, key='held')
+    assert model.compare([other], 'C').decisions[0].reason == 'unseen_quality_or_wait'
+    late = use(0.1, 0.2, key='held', pattern_at=math.nextafter(0.1 + 0.2, math.inf))
+    assert model.compare([late], 'C').decisions[0].reason == 'late_pattern'
+
+    adjacent = math.nextafter(0.2, math.inf)
+    second = replace(first, use=use(0, adjacent, 'train', 'other'), target=(0.2, 0.2))
+    model = EventCalibration.fit([first, second], version='adjacent')
+    for wait, gain in ((0.2, 0.5), (adjacent, 1.0)):
+        assert model.compare([use(0, wait, key='held')], 'C').decisions[0].rule.gain == (gain, gain)
+    # Both calibrated waits round to the same shifted timestamp. Neither is identifiable.
+    assert model.compare([use(0.1, 0.2, key='held')], 'C').decisions[0].level == 'A'
+
+
 def test_t24a_unseen_reports_stay_in_fallback_during_permutation():
     model = _fit('steane')
     cohort = _uses('steane', [_resource('plus', n, f'q{n}') for n in (0, 1, 2)])

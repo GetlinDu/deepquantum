@@ -1,4 +1,4 @@
-"""Single-round Steane and Knill GKP correction and syndrome decoding."""
+"""GKP correction, multi-round trajectories and classical outer-code interfaces."""
 
 from .gkp import DecodeResult, gkp_decode
 from .knill import KnillGKP, KnillMeasurementError, KnillRecord

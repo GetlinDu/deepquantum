@@ -22,6 +22,7 @@ from deepquantum.photonic.qec.readout import (
 )
 from deepquantum.photonic.qec.scores import gkp_confidence
 from deepquantum.photonic.qec.simulator import condition_gkp
+from deepquantum.photonic.qec.trajectory import GKPQECSimulator
 from deepquantum.photonic.qec.verification import verify
 
 
@@ -107,6 +108,19 @@ def test_virtual_frame_settlement_is_read_only_and_once(pauli):
     torch.testing.assert_close(info.rho, unitary @ baseline.rho @ unitary.mH)
     torch.testing.assert_close(info.z, baseline.z.flip(0) if x else baseline.z)
     torch.testing.assert_close(info.x, baseline.x.flip(0) if z else baseline.x)
+
+
+def test_logical_readout_full_loss_power_derivatives():
+    def measure(eta):
+        sim = GKPQECSimulator(protocol='memory', initial_logical='1', isometric=True, data_eta=eta)
+        m = sim.run().trajectories[0].readout['measurement']
+        return m.weight, m.z[0], m.x[0], m.overlap
+
+    power = torch.tensor(0.0, dtype=torch.double, requires_grad=True)
+    h = 1e-6
+    for value, nearby in zip(measure(power), measure(h), strict=True):
+        slope = torch.autograd.grad(value, power, retain_graph=True)[0]
+        torch.testing.assert_close(slope, (nearby - value.detach()) / h, atol=1e-6, rtol=1e-5)
 
 
 def test_large_pending_shift_keeps_density_terms_during_readout():

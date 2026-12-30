@@ -30,14 +30,22 @@ class Frame:
 
     def attenuate(self, amplitude: float, spacing: float) -> 'Frame':
         """Preserve the off-grid part of a known Pauli shift after attenuation."""
-        if amplitude == 1:
-            if isinstance(amplitude, torch.Tensor) and _has_derivative(amplitude):
-                # Keep the integer frame at the identity and its infinitesimal
-                # off-grid displacement for differentiation.
-                shifts = zip(self.continuous, self.pauli, strict=True)
-                return Frame(tuple(c + (amplitude - 1) * (c + p * spacing) for c, p in shifts), self.pauli)
+        if amplitude == 1 and not (isinstance(amplitude, torch.Tensor) and _has_derivative(amplitude)):
             return self
-        return Frame(tuple(amplitude * (c + p * spacing) for c, p in zip(self.continuous, self.pauli, strict=True)))
+        # A constant empty frame is independent of loss, even at zero
+        # transmission where differentiating sqrt(eta) * 0 would give NaN.
+        if not any(self.pauli) and all(
+            c == 0 and not (isinstance(c, torch.Tensor) and _has_derivative(c)) for c in self.continuous
+        ):
+            return self
+        # Split the attenuated total once. A sequence of attenuators must
+        # leave the same finite-envelope shift as their product.
+        offsets, bits = [], []
+        for c, p in zip(self.continuous, self.pauli, strict=True):
+            bit = int(p and amplitude * (c + spacing) >= spacing / 2)
+            offsets.append(amplitude * c + (amplitude * p - bit) * spacing)
+            bits.append(bit)
+        return Frame(tuple(offsets), tuple(bits))
 
 
 @dataclass(frozen=True)

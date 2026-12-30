@@ -89,8 +89,23 @@ def test_detector_references_and_calibration(axis):
         b = decode_record(replace(raw, value=value, reference=ref), strategy='fukui')
         torch.testing.assert_close(a.residual, b.residual)
         torch.testing.assert_close(a.llr, b.llr)
-    shrunk = frame.attenuate(0.9, A)
-    assert shrunk.continuous == pytest.approx((0.9 * (0.2 + A), -0.09)) and shrunk.pauli == (0, 0)
+
+
+@pytest.mark.parametrize('amplitude', [0.0, 0.1, 0.5, 0.9, 1.0])
+def test_frame_loss_scales_the_full_correction_once(amplitude):
+    frame = Frame((0.2, -0.1), (1, 0))
+    shrunk = frame.attenuate(amplitude, A)
+    assert shrunk.pauli == (int(amplitude >= 0.5), 0)
+    total = tuple(c + p * A for c, p in zip(shrunk.continuous, shrunk.pauli, strict=True))
+    assert total == pytest.approx((amplitude * (0.2 + A), -0.1 * amplitude))
+
+
+def test_frame_loss_composes_without_shifting_the_envelope():
+    frame = Frame(pauli=(1, 1))
+    split = frame.attenuate(0.6, A).attenuate(0.6, A)
+    direct = frame.attenuate(0.36, A)
+    assert split.pauli == direct.pauli == (0, 0)
+    assert split.continuous == pytest.approx(direct.continuous)
 
 
 def test_knill_receipt_requires_a_complete_decision(monkeypatch):
@@ -214,6 +229,15 @@ def test_knill_unequal_gate_noise_uses_measured_quadratures():
     _, r = condition_gkp(state, (0.0, 0.0), protocol='knill', noise=noise, sigma_eff=0.3)
     variances = r.densities.new_tensor(noise.gate_variance) + dqp.hbar / (4 * dqp.kappa**2)
     torch.testing.assert_close(r.densities, (2 * math.pi * variances).rsqrt())
+
+
+def test_empty_frame_skips_loss_derivative_but_preserves_trainable_shifts():
+    transmission = torch.tensor(0.0, requires_grad=True)
+    frame = Frame()
+    assert frame.attenuate(transmission.sqrt(), A) is frame
+    q = torch.tensor(0.0, requires_grad=True)
+    shifted = Frame((q, 0.0)).attenuate(0.7, A)
+    assert torch.autograd.grad(shifted.continuous[0], q)[0] == pytest.approx(0.7)
 
 
 def test_frame_loss_endpoint_retains_known_shift_derivative():

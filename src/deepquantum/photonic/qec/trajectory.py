@@ -18,7 +18,7 @@ import deepquantum.photonic as dqp
 from .._components import check_expansion, reduce_components
 from .._optics import gaussian_noise, translate
 from ..state import BargmannState, _has_derivative
-from .feedback import FrameReceipt, OuterDecoder, run_concatenated
+from .feedback import FrameReceipt, OuterDecoder, _active_blocks, run_concatenated
 from .gkp import _decode_grid
 from .heralding import EventCalibration, Use
 from .ideal import IdealGKPState, random_shift, retain_bell_output
@@ -248,6 +248,7 @@ class RunResult:
             preparation_failures=sum(t.failure == 'preparation' for t in self.trajectories),
             timeouts=sum(t.failure == 'timeout' for t in self.trajectories),
             measurement_failures=sum((t.failure or '').startswith('measurement:') for t in self.trajectories),
+            outer_incomplete=sum(t.failure == 'outer_incomplete' for t in self.trajectories),
             resource_photons=photons,
             photons_per_retained=photons / retained if photons is not None and retained else None,
             on_time=len(complete) / n,
@@ -347,7 +348,12 @@ def _ideal_round(cfg, state, values, trajectory, rid, decision, ledger, rng, act
             damping=cfg.damping[i],
             past_actions=tuple(actions),
         )
-        items.append(decode_record(row, strategy=cfg.strategy, margin=cfg.margin))
+        try:
+            items.append(decode_record(row, strategy=cfg.strategy, margin=cfg.margin))
+        except ValueError as error:
+            # Ideal measurements have only modular representatives, never absolute peaks.
+            observed = [a.residual for a in items] + [v.new_tensor(r)]
+            raise MeasurementError(error, observed, receipts) from error
         if knill:
             if not j:
                 continue
@@ -549,13 +555,18 @@ class GKPQECSimulator:
             )[logical_id]
         if outer_syndromes is not None:
             raise ValueError('Outer syndromes require an outer decoder')
-        return next(self._stream(logical_id, False, **inputs))
+        return next(self._stream(self.config, logical_id, False, **inputs))
 
-    def _stream(self, logical_id, outer_feedback, data=None, *, outcomes=None, event_rules=None, auxiliaries=None):
-        """Yield only the final result unless the outer decoder needs round and shot barriers."""
-        cfg = self.config
+    def _check_units(self):
         if self.units != (dqp.hbar, dqp.kappa):
             raise ValueError('Photonic units changed after experiment configuration')
+
+    def _stream(self, cfg, logical_id, outer_feedback, data=None, *, outcomes=None, event_rules=None, auxiliaries=None):
+        """Yield only the final result unless the outer decoder needs round and shot barriers."""
+        active = _active_blocks.get()
+        if active and (outer_feedback or self in active):
+            raise ValueError('Blocked reentrant GKP simulation during outer decoding')
+        self._check_units()
         if cfg.strict and (data is not None or auxiliaries is not None or event_rules is not None):
             raise ValueError('Mixed finite input requires explicit epsilon_reg')
         if cfg.protocol == 'memory' and any(v is not None for v in (outcomes, auxiliaries, event_rules)):
@@ -592,7 +603,15 @@ class GKPQECSimulator:
         shots = []
         for index in range(1, cfg.shots + 1):
             shot = yield from self._trajectory(
-                index, initial, data, code, outcomes, event_rules, auxiliaries, logical_id if outer_feedback else None
+                cfg,
+                index,
+                initial,
+                data,
+                code,
+                outcomes,
+                event_rules,
+                auxiliaries,
+                logical_id if outer_feedback else None,
             )
             shots.append(shot)
             if outer_feedback:
@@ -620,8 +639,7 @@ class GKPQECSimulator:
             time.perf_counter() - started,
         )
 
-    def _trajectory(self, index, initial, data, code, outcomes, event_rules, auxiliaries, logical_id):
-        cfg = self.config
+    def _trajectory(self, cfg, index, initial, data, code, outcomes, event_rules, auxiliaries, logical_id):
         seed = cfg.seed + index - 1
         rng = torch.Generator(device=cfg.device).manual_seed(seed)
         state = (
@@ -664,6 +682,14 @@ class GKPQECSimulator:
                 tuple(outer_receipts),
             )
 
+        def failed_measurement(error):
+            # No valid one-mode output exists after a partial measurement.
+            nonlocal state
+            state = None
+            timeline.update(output_mode=None)
+            diagnostics.append(timeline)
+            return finish(failure=f'measurement: {error}', partial=error.raw_samples, receipts=error.receipts)
+
         schedule = groupby(self.steps, key=attrgetter('round_id'))
         for (rid, group), row in zip(schedule, outcomes, strict=True):
             steps = tuple(group)
@@ -701,7 +727,10 @@ class GKPQECSimulator:
                 state.displace(*cfg.displacement)
                 state.displacement += random_shift(state.displacement, cfg.data_sigma, rng)
                 if not status and cfg.protocol != 'memory':
-                    state, result = _ideal_round(cfg, state, row, index, rid, decision, ledger, rng, actions)
+                    try:
+                        state, result = _ideal_round(cfg, state, row, index, rid, decision, ledger, rng, actions)
+                    except MeasurementError as error:
+                        return failed_measurement(error)
                     rounds.append(result)
                     frame = result.frame
                 timeline.update(moments=None)
@@ -792,13 +821,7 @@ class GKPQECSimulator:
                             **calibration,
                         )
                     except MeasurementError as error:
-                        # There is no valid one-mode output after a partial measurement.
-                        state = None
-                        timeline.update(output_mode=None)
-                        diagnostics.append(timeline)
-                        return finish(
-                            failure=f'measurement: {error}', partial=error.raw_samples, receipts=error.receipts
-                        )
+                        return failed_measurement(error)
                     rounds.append(result)
                     actions.extend(r.actual_action for r in result.receipts if r.feedback_applied)
                     frame = result.frame

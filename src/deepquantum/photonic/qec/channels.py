@@ -17,6 +17,11 @@ _PROBES = ('+', '-', '+i', '-i', '0', '1')
 _ATOL = 1e-7
 
 
+def _map_atol(matrix: torch.Tensor) -> float:
+    """Scale validation by the mean survival from the Choi matrix or the image of I."""
+    return _ATOL * min(1.0, matrix.trace().abs().item() / 2)
+
+
 def _check_block(rounds: int, duration_s: float | None, scope: str) -> None:
     if type(rounds) is not int or rounds < 1 or not isinstance(scope, str) or not scope.strip():
         raise ValueError('Expected a positive round count and a named scope')
@@ -40,6 +45,9 @@ class PauliNoiseModel:
     and duration. A decoder posterior or known frame is not a noise source.
     Draws are independent copies of the whole block. Repeating the model
     across qubits or times requires a separately justified independence assumption.
+    In the v1 schema, scope names the injection location, duration_s is the
+    block duration in seconds (None if unspecified), and twirl_error records
+    the discarded off-diagonal PTM norm only for explicit Pauli twirling.
     """
 
     probabilities: tuple[float, float, float, float]
@@ -108,9 +116,14 @@ class LogicalChannel:
     """Completely positive, trace-nonincreasing map for one logical qubit.
 
     The unnormalized Choi matrix uses input then output indices in the
-    logical computational basis. Projection loss remains in the trace.
-    Reconstruction is a diagnostic on detached complex128 data. Estimates
-    incompatible with a physical linear map beyond 1e-7 are rejected.
+    logical computational basis after settling known frames. Projection loss
+    remains in the trace. The v1 model describes one complete block without a
+    memory interface. For GKP runs, decoding uses the ideal logical readout
+    or projection onto the same isometry as the encoder.
+
+    Reconstruction uses detached CPU complex128 data. The absolute tolerance
+    for trace checks is 1e-7. Consistency, Hermiticity and complete positivity
+    checks scale this tolerance by the mean retention of the block.
     """
 
     def __init__(
@@ -132,10 +145,17 @@ class LogicalChannel:
             raise ValueError('Invalid encoding or shots per probe')
         if not isinstance(choi, torch.Tensor) or choi.shape != (4, 4) or not torch.isfinite(choi).all():
             raise ValueError('Expected a finite 4 x 4 Choi matrix')
-        self._choi = choi.detach().to(device='cpu', dtype=torch.cdouble, copy=True)
-        if not torch.allclose(self._choi, self._choi.mH, atol=_ATOL, rtol=0):
+        self._choi = choi.detach().to(device='cpu', dtype=torch.cdouble)
+        # For J + tol I >= 0, every entry is bounded by the largest diagonal
+        # of its output partial trace. Reject overflow before symmetrizing J.
+        if self._choi.abs().max() > 1 + 3 * _ATOL:
+            raise ValueError('Logical map is trace increasing or not completely positive')
+        # A small success probability must not hide a nonphysical conditional map.
+        atol = _map_atol(self._choi)
+        if not torch.allclose(self._choi, self._choi.mH, atol=atol, rtol=0):
             raise ValueError('Expected a Hermitian Choi matrix')
-        if torch.linalg.eigvalsh(self._choi).min() < -_ATOL:
+        self._choi = (self._choi + self._choi.mH) / 2
+        if torch.linalg.eigvalsh(self._choi).min() < -atol:
             raise ValueError('Logical map is not completely positive')
         self._trace = torch.einsum('iaja->ij', self._choi.reshape(2, 2, 2, 2))
         if torch.linalg.eigvalsh(self._trace).max() > 1 + _ATOL:
@@ -161,7 +181,7 @@ class LogicalChannel:
         pairs = torch.stack([rho.detach().to(device='cpu', dtype=torch.cdouble) for rho in states]).reshape(3, 2, 2, 2)
         sums = pairs.sum(1)
         identity = sums.mean(0)
-        if not torch.allclose(sums, identity.expand_as(sums), atol=_ATOL, rtol=0):
+        if not torch.allclose(sums, identity.expand_as(sums), atol=_map_atol(identity), rtol=0):
             raise ValueError('Opposite probe pairs disagree on the image of identity')
         images = torch.cat([identity[None], pairs[:, 0] - pairs[:, 1]])
         choi = torch.einsum('pji,pab->iajb', _PAULIS, images).reshape(4, 4) / 2
@@ -229,7 +249,7 @@ class LogicalChannel:
     @property
     def retention(self) -> float:
         """Average trace retained from a maximally mixed logical input."""
-        return self._choi.trace().real.item() / 2
+        return (self._choi.trace().real / 2).clamp(0, 1).item()
 
     @property
     def leakage(self) -> float:
@@ -256,7 +276,7 @@ class LogicalChannel:
         discarded = torch.linalg.vector_norm(r - r.diag().diag()).item()
         if type(twirl) is not bool or not twirl and discarded > _ATOL:
             raise ValueError('Non-Pauli channel requires explicit twirl=True')
-        weights = torch.tensor([1 + x + y + z, 1 + x - y - z, 1 - x + y - z, 1 - x - y + z], dtype=torch.double) / 4
+        weights = r.new_tensor([1 + x + y + z, 1 + x - y - z, 1 - x + y - z, 1 - x - y + z]) / 4
         if weights.min() < -_ATOL:
             raise ValueError('Unphysical Pauli probabilities')
         # Remove only negative roundoff admitted by the CP check above.
@@ -305,6 +325,6 @@ class LogicalChannel:
             encoding=packet['encoding'],
             shots=packet['shots'],
         )
-        if ptm.shape != (4, 4) or not torch.allclose(ptm, channel.ptm, atol=_ATOL, rtol=0):
+        if ptm.shape != (4, 4) or not torch.allclose(ptm, channel.ptm, atol=_ATOL * channel.retention, rtol=0):
             raise ValueError('Inconsistent PTM and Choi matrix')
         return channel

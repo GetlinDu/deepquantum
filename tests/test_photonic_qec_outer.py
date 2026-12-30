@@ -4,6 +4,7 @@ import json
 import math
 from dataclasses import FrozenInstanceError, replace
 
+import numpy as np
 import pytest
 import torch
 
@@ -67,6 +68,9 @@ def test_outer_batch_keeps_failed_slots_single_axis_and_zero_noise():
     payload = json.loads(json.dumps(batch.to_dict(), allow_nan=False))
     assert payload['observations'][0][0][0]['llr'] == [None, '+inf']
     assert OuterBatch.from_dict(payload) == batch
+    payload['observations'][0][0][0]['llr'][1] = math.inf
+    with pytest.raises(ValueError):
+        OuterBatch.from_dict(payload)
 
 
 def test_outer_snapshot_freezes_visible_event_and_risk_without_physical_state():
@@ -114,9 +118,12 @@ def test_hard_and_soft_use_only_current_visible_measurements():
         assert llr == pytest.approx(math.log((1 - p) / p))
 
 
-def test_outer_view_of_finite_round_and_incompatible_runs():
+def test_outer_view_of_finite_round_and_incompatible_runs(monkeypatch):
+    monkeypatch.setattr(dqp, 'kappa', 1 / np.sqrt(2))
     run = GKPQECSimulator(protocol='steane', evaluate=False, feedback_mode='output_only').run(outcomes=[(0.2, -0.1)])
     batch = run.analog_information()
+    monkeypatch.setattr(dqp, 'kappa', 0.5)
+    assert OuterBatch.from_dict(json.loads(json.dumps(batch.to_dict(), allow_nan=False))) == batch
     assert batch == OuterBatch.from_runs({'q0': run})
     assert batch.units == 'circuit'
     assert batch.observations[0][0][0].risk_basis == 'hypothetical_standard'
@@ -134,6 +141,31 @@ def test_outer_view_of_finite_round_and_incompatible_runs():
     ):
         with pytest.raises(ValueError):
             OuterBatch.from_runs({'q': run, 'r': other})
+
+
+def test_outer_export_rejects_dropped_shots_and_missing_or_reordered_corrections():
+    sim = GKPQECSimulator(protocol='steane', state='ideal', num_rounds=2, shots=2)
+    run = sim.run(outer_decoder=lambda rows, checks: {'q0': (1, 0)})
+    first, second = run.trajectories
+    assert run.analog_information().updated_pauli_frame[0, 0, 0].tolist() == [1, 0]
+    with pytest.raises(ValueError):
+        replace(run, trajectories=(first,)).analog_information()
+    for receipts in ((), first.outer_receipts[::-1]):
+        altered = replace(first, outer_receipts=receipts)
+        with pytest.raises(ValueError):
+            replace(run, trajectories=(altered, second)).analog_information()
+
+
+def test_outer_packet_preserves_tiny_positive_risks():
+    sim = GKPQECSimulator(protocol='steane', state='ideal', strategy='fukui', displacement=(0.1, 0.1), sigma_eff=0.25)
+    batch = sim.run().analog_information()
+    assert 0 < batch.p_error[0, 0, 0, 0] < 1e-8
+    assert OuterBatch.from_dict(batch.to_dict()) == batch
+    for name, values in (('llr', ['+inf', '+inf']), ('sigma_eff', [0, 0]), ('pauli_probs', [1, 0, 0, 0])):
+        packet = batch.to_dict()
+        packet['observations'][0][0][0][name] = values
+        with pytest.raises(ValueError):
+            OuterBatch.from_dict(packet)
 
 
 def test_outer_rejects_reordered_or_invalid_decoder_data():
@@ -154,10 +186,12 @@ def test_outer_rejects_reordered_or_invalid_decoder_data():
         ('pauli_probs', [1.0, 0, 0, 0]),
         ('p_error', [0, 1.2]),
         ('input_mode', 9),
+        ('spacing', 2.0),
         ('pauli_frame', [0, True]),
         ('round_id', 1),
         ('outer_round', 3),
         ('axis_times', [0.0, 0.0]),
+        ('axis_times', [0.5, 2.0]),
         ('true_error', 1),
     ):
         payload = batch.to_dict()

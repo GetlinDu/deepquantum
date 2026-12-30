@@ -7,6 +7,7 @@ from dataclasses import replace
 import pytest
 import torch
 
+import deepquantum as dq
 from deepquantum.photonic.qec.channels import LogicalChannel, PauliNoiseModel
 from deepquantum.photonic.qec.ideal import logical_vector
 from deepquantum.photonic.qec.trajectory import GKPQECSimulator
@@ -40,6 +41,14 @@ def test_pauli_noise_block_and_sampling():
     errors = loaded.sample(100_000, generator=torch.Generator().manual_seed(24))
     assert (errors == 1).double().mean() == pytest.approx(0.01, abs=0.002)
     assert (errors <= 1).all()
+
+
+def test_pauli_order_matches_native_qubit_channel():
+    probabilities = (0.53, 0.17, 0.21, 0.09)
+    angles = torch.tensor(probabilities, dtype=torch.double).sqrt().asin()
+    channel = LogicalChannel.from_probes(_probes(dq.Pauli(inputs=angles)))
+    with torch.device('meta'):
+        assert channel.effective_pauli_channel().probabilities == pytest.approx(probabilities)
 
 
 def test_optional_stim_pauli_location():
@@ -112,6 +121,22 @@ def test_subnormalized_filter_preserves_failure_mass():
         channel.effective_pauli_channel(twirl=True)
 
 
+def test_rare_branches_still_require_a_consistent_physical_map():
+    # An absolute 1e-7 check alone accepts even a transposition at this scale.
+    mass = 1e-9
+    outputs = _probes(lambda rho: mass * rho)
+    channel = LogicalChannel.from_probes(outputs)
+    assert channel.retention == pytest.approx(mass, abs=1e-18)
+    with pytest.raises(ValueError, match='Opposite'):
+        LogicalChannel.from_probes({**outputs, '0': 0.7 * outputs['0']})
+    with pytest.raises(ValueError, match='completely positive'):
+        LogicalChannel.from_probes({label: rho.mT for label, rho in outputs.items()})
+    with pytest.raises(ValueError, match='Hermitian'):
+        LogicalChannel.from_probes({label: rho * 1j for label, rho in outputs.items()})
+    with pytest.raises(ValueError, match='PTM'):
+        LogicalChannel.from_dict(channel.to_dict() | {'ptm': torch.zeros(4, 4).tolist()})
+
+
 def test_unsupported_packets_and_physical_constraints():
     with pytest.raises(ValueError, match='six'):
         LogicalChannel.from_probes({})
@@ -122,6 +147,8 @@ def test_unsupported_packets_and_physical_constraints():
         LogicalChannel.from_probes(_probes(lambda rho: rho.mT))
     with pytest.raises(ValueError, match='trace increasing'):
         LogicalChannel.from_probes(_probes(lambda rho: rho * 1.2))
+    with pytest.raises(ValueError, match='trace increasing'):
+        LogicalChannel(torch.eye(4, dtype=torch.double) * 1e308)
     with pytest.raises(ValueError, match='Hermitian'):
         LogicalChannel.from_probes(_probes(lambda rho: rho * 1j))
     channel = LogicalChannel.from_probes(outputs)
@@ -149,10 +176,12 @@ def test_no_invalid_or_posterior_tensor_as_physical_noise(value):
 
 
 @pytest.mark.parametrize('protocol', ['steane', 'knill'])
-def test_six_ideal_probes_through_two_rounds(protocol):
-    runs = _runs(protocol=protocol, state='ideal', shots=2, num_rounds=2, period_s=0.4)
+@pytest.mark.parametrize('dtype', ['float32', 'float64'])
+def test_six_ideal_probes_through_two_rounds(protocol, dtype):
+    runs = _runs(protocol=protocol, state='ideal', shots=2, num_rounds=2, period_s=0.4, dtype=dtype)
     channel = LogicalChannel.from_runs(runs)
     assert (channel.rounds, channel.duration_s, channel.shots) == (2, 0.8, 2)
+    assert 0 <= channel.leakage < 1e-7
     torch.testing.assert_close(channel.ptm, torch.eye(4, dtype=torch.double))
     # Known Knill byproducts are already settled by logical readout.
     assert channel.effective_pauli_channel().probabilities == pytest.approx((1, 0, 0, 0))

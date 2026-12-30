@@ -293,6 +293,16 @@ def test_scoring_failure_keeps_measurements_without_retry():
     assert t.readout is None and t.state is None
 
 
+def test_ideal_scoring_failure_preserves_the_measured_prefix_and_stops_outer_decoding():
+    sim = GKPQECSimulator(protocol='steane', state='ideal', sigma_eff=(0.35, 0.0), displacement=(0.2, 0.1))
+    run = sim.run(outer_decoder=lambda rows, checks: pytest.fail('Incomplete observations'))
+    shot = run.trajectories[0]
+    assert run.summary['measurement_failures'] == 1 and 'zero noise' in shot.failure
+    assert len(shot.partial_receipts) == 1 and not shot.outer_receipts
+    assert tuple(map(float, shot.partial_samples)) == pytest.approx((0.2, 0.1))
+    assert shot.readout is None and shot.state is None
+
+
 def test_timeout_keeps_elapsed_data_channel():
     params = dict(storage_decay=0.2, data_eta=0.9, displacement=(0.3, 0.1), period_s=1.0)
     arrivals = ((Arrival(0.5), Arrival(1.2)),)

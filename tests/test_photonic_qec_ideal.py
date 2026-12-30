@@ -102,6 +102,13 @@ def test_ideal_grid_rejects_unsupported_operations():
     torch.testing.assert_close(state.lattice, torch.eye(2, dtype=torch.long))
 
 
+@pytest.mark.parametrize('label', ['+', '-', '+i', '-i'])
+def test_float32_probes_have_unit_trace(label):
+    state = IdealGKPState.from_logical(label, dtype=torch.float32)
+    assert state.logical_dm.dtype == torch.cfloat
+    assert state.logical_dm.trace().item() == 1.0
+
+
 @pytest.mark.parametrize('device', ['cpu'] + (['cuda'] if torch.cuda.is_available() else []))
 @pytest.mark.parametrize('dtype', [torch.float32, torch.float64])
 @pytest.mark.parametrize(('label', 'axis'), [('0', 'q'), ('+', 'p'), ('qunaught', 'q')])

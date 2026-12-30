@@ -17,6 +17,10 @@ from ..state import BargmannState, BosonicState, GKPStateBargmann
 from .ideal import logical_vector
 from .knill import _default_spacing
 
+# Include the branch normalization in the full-loss power derivative, just
+# as for the projected matrix and the native marginal readouts.
+_readout_weight = _loss_readout(_branch_density)
+
 
 @dataclass(frozen=True)
 class PhysicalMoments:
@@ -195,7 +199,7 @@ def logical_readout(
     input_dtype = state.mat_a.real.dtype
     state = state._new(state._readout_kernel())
     probe = logical_vector(target).to(state.mat_a)
-    weight = _branch_density(state, input_dtype=input_dtype)[0]
+    weight = _readout_weight(state, input_dtype=input_dtype)[0]
     if not torch.isfinite(weight) or weight <= 0:
         raise ValueError('Logical readout requires positive branch weight')
     for axis, shift in enumerate(shifts):

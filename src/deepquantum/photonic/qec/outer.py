@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, fields, replace
+from dataclasses import dataclass, fields, replace
 from typing import NamedTuple, TYPE_CHECKING
 
 import torch
@@ -26,6 +26,13 @@ _HEADER = {
 }
 
 
+def _scalar(value: float | torch.Tensor | None) -> float | None:
+    """Detach tensor values and convert circuit scalars to plain JSON numbers."""
+    if value is None:
+        return None
+    return float(value.detach() if isinstance(value, torch.Tensor) else value)
+
+
 def _finite(value: float) -> bool:
     return type(value) in (float, int) and math.isfinite(value)
 
@@ -36,6 +43,11 @@ def _name(value: str) -> bool:
 
 def _bits(pair: _BITS) -> bool:
     return isinstance(pair, tuple) and len(pair) == 2 and all(type(v) is int and v in (0, 1) for v in pair)
+
+
+def _same_probability(a: float, b: float) -> bool:
+    # A single-precision posterior may underflow while its log odds remain finite.
+    return math.isclose(a, b, rel_tol=1e-6, abs_tol=torch.finfo(torch.float32).tiny)
 
 
 class PauliPosterior(NamedTuple):
@@ -105,9 +117,6 @@ class OuterObservation:
         def pair(get):
             return tuple(get(axes[axis]) if axis in axes else None for axis in 'qp')
 
-        def scalar(x):
-            return x.detach().item() if isinstance(x, torch.Tensor) else x
-
         return cls(
             logical_id=logical_id,
             trajectory_id=row.trajectory_id,
@@ -120,20 +129,20 @@ class OuterObservation:
             strategy=result.strategy,
             risk_basis=result.risk_basis,
             model_id=row.model_id,
-            spacing=scalar(result.spacing),
+            spacing=_scalar(result.spacing),
             event=row.event,
             resource_id=row.resource_id,
-            axis_times=pair(lambda a: scalar(a.record.time_s)),
-            calibrated=pair(lambda a: scalar(a.calibrated)),
-            residual=pair(lambda a: scalar(a.residual)),
+            axis_times=pair(lambda a: _scalar(a.record.time_s)),
+            calibrated=pair(lambda a: _scalar(a.calibrated)),
+            residual=pair(lambda a: _scalar(a.residual)),
             parity=pair(lambda a: a.parity),
-            sigma_eff=pair(lambda a: scalar(a.sigma_eff)),
-            p_error=pair(lambda a: scalar(a.p_error)),
-            llr=pair(lambda a: scalar(a.llr)),
+            sigma_eff=pair(lambda a: _scalar(a.sigma_eff)),
+            p_error=pair(lambda a: _scalar(a.p_error)),
+            llr=pair(lambda a: _scalar(a.llr)),
             reliable=pair(lambda a: a.reliable),
             pauli_probs=PauliPosterior(*probs.detach().tolist()) if probs is not None else None,
             pauli_frame=result.frame.pauli,
-            continuous_frame=tuple(map(scalar, result.frame.continuous)),
+            continuous_frame=tuple(map(_scalar, result.frame.continuous)),
         )
 
     @property
@@ -192,7 +201,9 @@ class OuterObservation:
                 or bit not in (0, 1)
                 or type(llr) not in (int, float)
                 or not llr >= 0
-                or not math.isclose(p, (1 - p) * math.exp(-llr), rel_tol=1e-5, abs_tol=1e-7)
+                or (sigma == 0 and (r != 0 or llr != math.inf))
+                or (llr == math.inf and p != 0)
+                or not _same_probability(p, (1 - p) * math.exp(-llr))
                 or (type(reliable) is not bool if self.strategy == 'fukui' else reliable is not None)
             ):
                 raise ValueError('Invalid axis observation')
@@ -209,23 +220,25 @@ class OuterObservation:
                 or len(probs) != 4
                 or not all(_finite(v) and 0 <= v <= 1 for v in probs)
                 or not math.isclose(sum(probs), 1, abs_tol=1e-6)
-                or not math.isclose(probs[1] + probs[2], x, abs_tol=1e-6)
-                or not math.isclose(probs[3] + probs[2], z, abs_tol=1e-6)
-                or not math.isclose(probs[2], x * z, abs_tol=1e-6)
+                or not _same_probability(probs[1] + probs[2], x)
+                or not _same_probability(probs[3] + probs[2], z)
+                or not _same_probability(probs[2], x * z)
             ):
                 raise ValueError('Invalid standard-decision Pauli posterior')
             object.__setattr__(self, 'pauli_probs', PauliPosterior(*probs))
 
     def _to_dict(self) -> dict:
-        record = asdict(self)
-        record['llr'] = tuple('+inf' if x == math.inf else x for x in self.llr)
-        return {k: list(v) if isinstance(v, tuple) else v for k, v in record.items()}
+        record = {k: list(v) if isinstance(v, tuple) else v for k, v in vars(self).items()}
+        record['llr'] = ['+inf' if x == math.inf else x for x in self.llr]
+        return record
 
     @classmethod
     def _from_dict(cls, record: dict) -> OuterObservation:
         if not isinstance(record, dict) or set(record) != {f.name for f in fields(cls)}:
             raise ValueError('Missing or unknown observation fields')
         values = {k: tuple(v) if isinstance(v, list) else v for k, v in record.items()}
+        if math.inf in values['llr']:
+            raise ValueError("Encode infinite log odds as '+inf'")
         values['llr'] = tuple(math.inf if x == '+inf' else x for x in values['llr'])
         return cls(**values)
 
@@ -268,7 +281,7 @@ class OuterBatch:
         first = next(iter(runs.values()))
         n = first.resolved_config['num_rounds']
         shots = len(first.trajectories)
-        units = tuple(first.manifest[k] for k in ('units', 'hbar', 'kappa'))
+        units = first.manifest['units'], _scalar(first.manifest['hbar']), _scalar(first.manifest['kappa'])
         labels = tuple(range(1, n + 1)) if outer_rounds is None else tuple(outer_rounds)
         groups = {} if correlation_groups is None else correlation_groups
         if len(labels) != n or not isinstance(groups, Mapping) or not groups.keys() <= runs.keys():
@@ -279,6 +292,7 @@ class OuterBatch:
             if (
                 cfg['protocol'] == 'memory'
                 or cfg['num_rounds'] != n
+                or cfg['shots'] != shots
                 or len(run.trajectories) != shots
                 or tuple(run.manifest[k] for k in ('units', 'hbar', 'kappa')) != units
                 or (cfg.get('outer_feedback') and cfg['logical_id'] != key)
@@ -288,16 +302,19 @@ class OuterBatch:
                 rounds = trajectory.rounds
                 if len(rounds) > n or (len(rounds) != n and trajectory.failure is None):
                     raise ValueError('Unexpected number of completed rounds')
-                receipts = {r.observation.round_id: r for r in trajectory.outer_receipts}
-                if len(receipts) != len(trajectory.outer_receipts) or any(r > len(rounds) for r in receipts):
-                    raise ValueError('Duplicate or unmatched feedback receipts')
+                receipts = trajectory.outer_receipts
+                # A failed peer stops the current slot after inner recovery, before the outer update.
+                completed = len(rounds) - int(trajectory.failure == 'outer_incomplete')
+                if len(receipts) != (completed if cfg.get('outer_feedback') else 0) or any(
+                    r.observation.round_id != i for i, r in enumerate(receipts, 1)
+                ):
+                    raise ValueError('Duplicate, missing or out-of-order feedback receipts')
                 for i, slot in enumerate(shot):
                     if i >= len(rounds):
                         slot.append(None)
                         continue
-                    timeline = trajectory.diagnostics[i]
-                    receipt = receipts.get(i + 1)
-                    if receipt is not None:
+                    if i < len(receipts):
+                        receipt = receipts[i]
                         obs = replace(
                             receipt.observation,
                             outer_round=labels[i],
@@ -307,6 +324,7 @@ class OuterBatch:
                         if obs.updated_pauli_frame != receipt.frame.pauli:
                             raise ValueError('Feedback frame disagrees with correction')
                     else:
+                        timeline = trajectory.diagnostics[i]
                         obs = OuterObservation.from_round(
                             rounds[i],
                             logical_id=key,
@@ -335,6 +353,9 @@ class OuterBatch:
             or not self.observations
         ):
             raise ValueError('Invalid logical IDs, outer rounds, groups, units or empty shots')
+        # Imported snapshots use their own units, independent of the current photonic globals.
+        scale = 1.0 if self.units == 'canonical' else math.sqrt(self.hbar / 2) / self.kappa
+        spacing = math.sqrt(math.pi) * scale
         for s, shot in enumerate(self.observations, 1):
             if len(shot) != len(labels) or any(len(slot) != len(keys) for slot in shot):
                 raise ValueError('Inconsistent observation dimensions')
@@ -345,9 +366,15 @@ class OuterBatch:
                     ids = obs.logical_id, obs.round_id, obs.trajectory_id, obs.outer_round, obs.correlation_group
                     if ids != (keys[k], rid, s, labels[rid - 1], groups[k]):
                         raise ValueError('Observation does not match its shot, round or logical qubit')
+                    if not math.isclose(obs.spacing, spacing, rel_tol=1e-7):
+                        raise ValueError('Grid spacing does not match observation units')
                     if rid > 1:
                         prior = shot[rid - 2][k]
-                        if prior is None or prior.output_mode != obs.input_mode or prior.time_s > obs.time_s:
+                        if (
+                            prior is None
+                            or prior.output_mode != obs.input_mode
+                            or any(t is not None and t < prior.time_s for t in obs.axis_times)
+                        ):
                             raise ValueError('Broken mode continuity or noncausal observation history')
 
     def _tensor(self, name: str, width: int = 2, dtype: torch.dtype = torch.double) -> torch.Tensor:

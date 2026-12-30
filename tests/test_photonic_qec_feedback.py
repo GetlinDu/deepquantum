@@ -6,6 +6,7 @@ from dataclasses import FrozenInstanceError, replace
 import pytest
 import torch
 
+import deepquantum.photonic as dqp
 from deepquantum.photonic.qec.channels import PauliNoiseModel
 from deepquantum.photonic.qec.feedback import run_concatenated
 from deepquantum.photonic.qec.outer import OuterBatch
@@ -75,15 +76,18 @@ def test_repetition_code_corrects_a_logical_x_on_each_site():
             assert tr.outer_receipts[0].syndrome == syndrome
 
 
-def test_nested_runs_are_independent_and_duplicate_receipts_are_rejected():
+def test_reentrant_feedback_and_duplicate_receipts_are_rejected():
     sim = _block()
 
     def decode(rows, bits):
-        nested = sim.run(outer_decoder=lambda obs, checks: {'q0': (0, 1)})
-        assert nested.trajectories[0].frame.pauli == (0, 1)
-        return {'q0': (1, 0)}
+        sim.run(outer_decoder=lambda obs, checks: {'q0': (0, 1)})
 
-    run = sim.run(outer_decoder=decode)
+    with pytest.raises(ValueError, match='reentrant'):
+        sim.run(outer_decoder=decode)
+    with pytest.raises(ValueError, match='reentrant'):
+        sim.run(outer_decoder=decode, outer_syndromes=lambda rows: sim.run())
+    # A failing callback must release the guard for the next experiment.
+    run = sim.run(outer_decoder=lambda rows, bits: {'q0': (1, 0)})
     shot = run.trajectories[0]
     assert len(shot.outer_receipts) == 1 and shot.frame.pauli == (1, 0)
     duplicate = replace(shot, outer_receipts=shot.outer_receipts * 2)
@@ -99,6 +103,58 @@ def _match_repetition(rows, syndrome):
     matcher = pymatching.Matching(checks, weights=[row.llr[0] for row in rows])
     correction = matcher.decode(np.asarray(syndrome, dtype=np.uint8))
     return {r.logical_id: (x, 0) for r, x in zip(rows, correction, strict=True)}
+
+
+def test_callback_cannot_mix_quadrature_units(monkeypatch):
+    def decode(rows, checks):
+        monkeypatch.setattr(dqp, 'hbar', dqp.hbar * 2)
+        return {'q0': (1, 0)}
+
+    with pytest.raises(ValueError, match='units'):
+        GKPQECSimulator(protocol='steane', num_rounds=2).run(outer_decoder=decode)
+
+
+def test_small_loss_does_not_convert_a_logical_frame_into_a_physical_shift():
+    def run(eta):
+        sim = GKPQECSimulator(protocol='steane', data_eta=eta, num_rounds=2)
+        return sim.run(outcomes=[(0.0, 0.0)] * 2, outer_decoder=lambda rows, bits: {'q0': (1, 0)}).trajectories[0]
+
+    # Two X corrections cancel. An infinitesimal loss between them must not
+    # translate the finite envelope by a full lattice spacing at readout.
+    ideal, lossy = run(1.0), run(1.0 - 1e-10)
+    assert lossy.frame.pauli == ideal.frame.pauli == (0, 0)
+    torch.testing.assert_close(lossy.readout['measurement'].rho, ideal.readout['measurement'].rho)
+
+
+def test_default_blocks_have_reproducible_separate_shot_streams():
+    blocks = {k: _block(data_sigma=0.14, shots=3) for k in ('a', 'b')}
+
+    def decode(rows, bits):
+        return {r.logical_id: (0, 0) for r in rows}
+
+    runs = run_concatenated(blocks, decode)
+    assert len({t.seed for run in runs.values() for t in run.trajectories}) == 6
+    assert not torch.equal(runs['a'].analog_information().residual, runs['b'].analog_information().residual)
+    for key, result in runs.items():
+        replay = _block(data_sigma=0.14, shots=3, seed=result.manifest['seed']).run()
+        torch.testing.assert_close(replay.analog_information().residual, result.analog_information().residual)
+        assert result.resolved_config['seed'] == result.trajectories[0].seed
+        assert 'seed' not in blocks[key].raw_config
+
+
+def test_implicit_seeds_avoid_explicit_ranges_and_torch_decoder_bits_are_supported():
+    implicit = _block(shots=2)
+    seed = implicit.config.seed
+    explicit = _block(shots=2, seed=seed - 1)
+    blocks = {'a': implicit, 'b': explicit, 'c': explicit}
+
+    def decode(rows, checks):
+        bits = torch.tensor(checks)
+        return {r.logical_id: (x, 0) for r, x in zip(rows, bits, strict=True)}
+
+    runs = run_concatenated(blocks, decode, syndromes=torch.tensor([[[0, 1, 1]], [[1, 0, 0]]]))
+    assert [run.manifest['seed'] for run in runs.values()] == [seed + 1, seed - 1, seed - 1]
+    assert [t.frame.pauli for t in runs['a'].trajectories] == [(0, 0), (1, 0)]
 
 
 def test_analog_repetition_with_pymatching():
@@ -142,6 +198,7 @@ def test_failed_peer_stops_joint_decoding_and_does_not_skip_the_next_shot():
 
     runs = run_concatenated(blocks, decode)
     assert seen == [(1, 1), (2, 1)]
+    assert runs['a'].summary['outer_incomplete'] == 2 and runs['b'].summary['outer_incomplete'] == 0
     for a, b in zip(runs['a'].trajectories, runs['b'].trajectories, strict=True):
         assert (a.failure, b.failure) == ('outer_incomplete', 'timeout')
         assert len(a.outer_receipts) == len(b.outer_receipts) == 1

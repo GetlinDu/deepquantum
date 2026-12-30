@@ -231,6 +231,15 @@ def test_adaptive_tail_and_explicit_failure(monkeypatch):
     assert torch.equal(seed.get_state(), rng_after_one)
 
 
+def test_sampler_does_not_count_allocation_failure_as_a_bad_shot(monkeypatch):
+    def fail(*_):
+        raise torch.cuda.OutOfMemoryError('projection allocation failed')
+
+    monkeypatch.setattr(_homodyne, '_condition', fail)
+    with pytest.raises(torch.cuda.OutOfMemoryError, match='projection allocation'):
+        sample_homodyne(dq.BargmannState('vac', nmode=2), 0)
+
+
 def test_squeezed_comb_against_refined_marginal():
     # A conjugate-quadrature readout needs the interference of distant ket terms.
     circuit = dq.QumodeCircuit(2, 'vac', backend='bargmann')

@@ -39,10 +39,10 @@ class Use:
             s.source,
             s.reference_plane,
             s.quality,
-            self.used_at - s.ready,
             self.event.detector,
             self.event.measured,
             self.event.kept,
+            self.used_at - s.ready,
         )
         return key if level == 'B' else key + (pattern,)
 
@@ -236,14 +236,30 @@ class EventCalibration:
         if len({u.event.spec.instance for u in uses}) != len(uses):
             raise ValueError('Duplicate preparation instance in a comparison cohort')
         models = {(f.level, f.key): f for f in self.fits}
+        waits = defaultdict(list)
+        for f in self.fits:
+            if f.level == 'B':
+                waits[f.key[:-1]].append(f.key)
+
+        def quality_key(u: Use):
+            key = u._key('B')
+            ready = u.event.spec.ready
+            if not ready or not key[-1]:
+                return key
+            # Subtracting a shifted clock origin can lose the original duration.
+            # Replay the addition without rounding clocks or merging nearby fits.
+            matches = [k for k in waits[key[:-1]] if ready + k[-1] == u.used_at]
+            return matches[0] if len(matches) == 1 else None
+
+        keys = [quality_key(u) for u in uses]
         patterns = [u.event.pattern if u.event.spec.pattern_at <= u.cutoff else None for u in uses]
         eligible = exchanged = 0
         if group == 'D':
             strata = defaultdict(list)
             rng = random.Random(seed)
             for i, u in enumerate(uses):
-                if ('C', u._key('C', patterns[i])) in models:
-                    strata[(u.event.spec.batch, u.cutoff, u._key('B'))].append(i)
+                if keys[i] is not None and ('C', (*keys[i], patterns[i])) in models:
+                    strata[(u.event.spec.batch, u.cutoff, keys[i])].append(i)
             for ids in strata.values():
                 if len({patterns[i] for i in ids}) < 2:
                     continue
@@ -255,7 +271,7 @@ class EventCalibration:
                     patterns[i] = value
 
         decisions = []
-        for u, pattern in zip(uses, patterns, strict=True):
+        for u, pattern, key in zip(uses, patterns, keys, strict=True):
             s = u.event.spec
             s.check_units()
             fit = models.get(('A', u._key('A')))
@@ -263,7 +279,7 @@ class EventCalibration:
                 raise ValueError('No independent baseline calibration for this resource')
             reason = None
             if group != 'A':
-                quality = models.get(('B', u._key('B')))
+                quality = models.get(('B', key))
                 if s.quality is None:
                     reason = 'missing_quality'
                 elif quality is None:
@@ -271,7 +287,7 @@ class EventCalibration:
                 else:
                     fit = quality
                     if group in ('C', 'D'):
-                        match = models.get(('C', u._key('C', pattern)))
+                        match = models.get(('C', (*key, pattern)))
                         if pattern is None:
                             reason = 'late_pattern' if s.pattern_at > u.cutoff else 'missing_pattern'
                         elif match is None:

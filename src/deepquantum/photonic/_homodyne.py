@@ -369,6 +369,8 @@ def sample_homodyne(
     try:
         retained, density = _condition(state, wire, (raw - offset) / scale, phi)
         density = _raw_density(density, scale)
+    except torch.cuda.OutOfMemoryError:
+        raise
     except (ValueError, RuntimeError) as exc:
         raise HomodyneSamplingError(str(exc), raw) from exc
     return retained, density, raw
